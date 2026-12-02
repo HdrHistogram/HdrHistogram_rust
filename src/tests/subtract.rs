@@ -99,6 +99,56 @@ fn subtract_to_negative_counts_error() {
 }
 
 #[test]
+fn subtract_to_negative_counts_error_on_later_value_leaves_minuend_unchanged() {
+    let mut h1 = Histogram::<u64>::new_with_max(u64::MAX, 3).unwrap();
+    let mut h2 = Histogram::<u64>::new_with_max(u64::MAX, 3).unwrap();
+
+    h1.record_n(TEST_VALUE_LEVEL, 5).unwrap();
+    h1.record_n(10 * TEST_VALUE_LEVEL, 1).unwrap();
+    h1.record_n(1000 * TEST_VALUE_LEVEL, 5).unwrap();
+    // The first value subtracts fine, the second one is what fails
+    h2.record_n(TEST_VALUE_LEVEL, 2).unwrap();
+    h2.record_n(10 * TEST_VALUE_LEVEL, 3).unwrap();
+
+    let before = h1.clone();
+
+    assert_eq!(
+        SubtractionError::SubtrahendCountExceedsMinuendCount,
+        h1.subtract(&h2).unwrap_err()
+    );
+
+    assert_eq!(before, h1);
+    assert_eq!(11, h1.len());
+    assert_min_max_count(h1);
+}
+
+#[test]
+fn subtract_to_negative_counts_error_with_coarser_minuend_leaves_minuend_unchanged() {
+    // With 1 significant digit 1000 and 1001 share a bucket in the minuend
+    // so each count fits on its own and only the second subtraction fails
+    let mut h1 = Histogram::<u64>::new_with_max(100_000, 1).unwrap();
+    let mut h2 = Histogram::<u64>::new_with_max(100_000, 3).unwrap();
+
+    h1.record_n(1, 4).unwrap();
+    h1.record_n(1000, 5).unwrap();
+    h1.record_n(50_000, 2).unwrap();
+    h2.record_n(1, 4).unwrap();
+    h2.record_n(1000, 3).unwrap();
+    h2.record_n(1001, 3).unwrap();
+
+    let before = h1.clone();
+
+    assert_eq!(
+        SubtractionError::SubtrahendCountExceedsMinuendCount,
+        h1.subtract(&h2).unwrap_err()
+    );
+
+    assert_eq!(before, h1);
+    assert_eq!(11, h1.len());
+    assert_min_max_count(h1);
+}
+
+#[test]
 fn subtract_subtrahend_values_outside_minuend_range_error() {
     let max = u64::MAX / 2;
     let mut h1 = Histogram::<u64>::new_with_max(max, 3).unwrap();
