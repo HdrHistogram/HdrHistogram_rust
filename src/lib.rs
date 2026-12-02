@@ -607,6 +607,7 @@ impl<T: Counter> Histogram<T> {
 
         // If total_count is at the max value, it may have saturated, so we must restat
         let mut needs_restat = self.total_count == u64::MAX;
+        let original_total_count = self.total_count;
 
         for i in 0..subtrahend.distinct_values() {
             let other_count = subtrahend
@@ -614,19 +615,31 @@ impl<T: Counter> Histogram<T> {
                 .expect("index inside subtrahend len must exist");
             if other_count != T::zero() {
                 let other_value = subtrahend.value_for(i);
-                {
-                    let mut_count = self.mut_at(other_value);
+                let Some(c) = self.mut_at(other_value) else {
+                    panic!("Tried to subtract value outside of range: {}", other_value);
+                };
 
-                    if let Some(c) = mut_count {
-                        // TODO Perhaps we should saturating sub here? Or expose some form of
-                        // pluggability so users could choose to error or saturate? Both seem
-                        // useful. It's also sort of inconsistent with overflow, which now
-                        // saturates.
-                        *c = (*c)
-                            .checked_sub(&other_count)
-                            .ok_or(SubtractionError::SubtrahendCountExceedsMinuendCount)?;
-                    } else {
-                        panic!("Tried to subtract value outside of range: {}", other_value);
+                // TODO Perhaps we should saturating sub here? Or expose some form of
+                // pluggability so users could choose to error or saturate? Both seem
+                // useful. It's also sort of inconsistent with overflow, which now
+                // saturates.
+                match c.checked_sub(&other_count) {
+                    Some(remaining) => *c = remaining,
+                    None => {
+                        // Put back what we already took so an error leaves self as it was.
+                        // Checking every count up front isn't enough, several subtrahend
+                        // values can land in the same bucket of a coarser minuend
+                        for j in 0..i {
+                            let taken = subtrahend.counts[j];
+                            if taken != T::zero() {
+                                let c = self
+                                    .mut_at(subtrahend.value_for(j))
+                                    .expect("already subtracted from this value");
+                                *c = *c + taken;
+                            }
+                        }
+                        self.total_count = original_total_count;
+                        return Err(SubtractionError::SubtrahendCountExceedsMinuendCount);
                     }
                 }
 
