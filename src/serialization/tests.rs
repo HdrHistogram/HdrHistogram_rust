@@ -230,6 +230,50 @@ fn deserialize_payload_len_beyond_max_encoded_size() {
 }
 
 #[test]
+fn deserialize_counts_up_to_end_of_counts_array() {
+    // 2048 counts
+    for (case, counts_or_zeros, total_count) in [
+        ("a count, then zeros", vec![1, -2047], 1),
+        ("zeros, then a count", vec![-2047, 1], 1),
+        ("one run of zeros", vec![-2048], 0),
+        ("two runs of zeros", vec![-2047, -1], 0),
+        ("single zeros", vec![0; 2048], 0),
+    ] {
+        let payload = v2_payload(&counts_or_zeros);
+        let vec = v2_bytes(payload.len() as u32, 1, 2047, 3, &payload);
+
+        let h: Histogram<u64> = Deserializer::new()
+            .deserialize(&mut vec.as_slice())
+            .unwrap();
+        assert_eq!(total_count, h.len(), "{case}");
+    }
+}
+
+#[test]
+fn deserialize_counts_past_end_of_counts_array() {
+    // 2048 counts
+    for (case, counts_or_zeros) in [
+        ("a count past the end", vec![-2048, 1]),
+        ("a zero past the end", vec![-2048, 0]),
+        ("one zero too many", vec![0; 2049]),
+        ("a run that ends past the end", vec![-2049]),
+        ("a run past the end", vec![-2048, -1]),
+        ("a run after the last count", vec![-2047, 1, -1]),
+        ("a run of i64::MIN zeros", vec![i64::MIN]),
+    ] {
+        let payload = v2_payload(&counts_or_zeros);
+        let vec = v2_bytes(payload.len() as u32, 1, 2047, 3, &payload);
+
+        let res: Result<Histogram<u64>, _> = Deserializer::new().deserialize(&mut vec.as_slice());
+        assert_eq!(
+            DeserializeError::EncodedArrayTooLong.to_string(),
+            res.unwrap_err().to_string(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn encode_counts_all_zeros() {
     let h = histo64(1, u64::MAX, 3);
     let counts_len = h.counts.len();
@@ -600,6 +644,20 @@ fn v2_bytes(payload_len: u32, low: u64, high: u64, digits: u32, payload: &[u8]) 
 
     vec.extend_from_slice(payload);
     vec
+}
+
+/// The payload that `encode_counts` would write for these numbers: a count as it is, and a run of
+/// zeros as the negative of its length.
+fn v2_payload(counts_or_zeros: &[i64]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let mut buf = [0; 9];
+
+    for &count_or_zeros in counts_or_zeros {
+        let bytes_written = varint_write(zig_zag_encode(count_or_zeros), &mut buf);
+        payload.extend_from_slice(&buf[..bytes_written]);
+    }
+
+    payload
 }
 
 /// `v2`, compressed and framed the way `V2DeflateSerializer` does it.

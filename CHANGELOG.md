@@ -18,6 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   `EncodedArrayTooLong`, before it allocates anything for the payload.
   It used to size its buffer by whatever length the header gave, so 40
   bytes of input could make it allocate and zero 4 GiB before failing.
+- `Deserializer` now also rejects zero counts past the end of the counts
+  array with `EncodedArrayTooLong`, as it already did for non-zero
+  counts. Before, a payload of nothing but zeros was read as an empty
+  histogram however long it was, and a run of `i64::MIN` zeros panicked
+  in debug builds.
 
 ### Removed
 
