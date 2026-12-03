@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   `InvalidCookie`. This happened when those last bytes came in a
   separate read, as they can from a socket, and with any reader when the
   compressed length was a few bytes over a multiple of 32 KiB.
+- `Deserializer` now reads the zlib stream of a V2 + DEFLATE histogram
+  to its end, so a wrong checksum is always caught, and data after the
+  histogram in the stream is rejected with `EncodedArrayTooLong`.
 
 ### Removed
 

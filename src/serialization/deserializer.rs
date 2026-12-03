@@ -135,6 +135,12 @@ impl Deserializer {
 
         let h = self.deser_v2(&mut deflate_reader)?;
 
+        // Nothing may follow the histogram in the zlib stream, and reading up to its end verifies
+        // the checksum. (io::copy retries on Interrupted, a plain read would not.)
+        if io::copy(&mut deflate_reader.by_ref().take(1), &mut io::sink())? != 0 {
+            return Err(DeserializeError::EncodedArrayTooLong);
+        }
+
         // The decoder doesn't necessarily read all of the bytes this histogram takes up in the
         // reader. Skip the rest, so that the next histogram can be read from the same reader.
         let _ = io::copy(&mut deflate_reader.into_inner(), &mut io::sink())?;

@@ -1,4 +1,6 @@
-use super::deserializer::{Deserializer, varint_read, varint_read_slice, zig_zag_decode};
+use super::deserializer::{
+    DeserializeError, Deserializer, varint_read, varint_read_slice, zig_zag_decode,
+};
 use super::v2_serializer::{
     counts_array_max_encoded_size, encode_counts, varint_write, zig_zag_encode,
 };
@@ -234,6 +236,42 @@ fn deserialize_deflate_skips_to_end_of_compressed_length() {
     }
 
     assert!(reader.input.is_empty());
+}
+
+#[test]
+fn deserialize_deflate_data_after_histogram() {
+    let mut h = histo64(1, 2047, 3);
+    h.record(42).unwrap();
+
+    let mut v2 = Vec::new();
+    let _ = V2Serializer::new().serialize(&h, &mut v2).unwrap();
+
+    // a byte in the zlib stream that isn't part of the histogram
+    v2.push(0);
+
+    let res: Result<Histogram<u64>, _> =
+        Deserializer::new().deserialize(&mut v2_deflate_bytes(&v2).as_slice());
+    assert_eq!(
+        DeserializeError::EncodedArrayTooLong.to_string(),
+        res.unwrap_err().to_string()
+    );
+}
+
+#[test]
+fn deserialize_deflate_corrupt_checksum() {
+    let mut h = histo64(1, 2047, 3);
+    h.record(42).unwrap();
+
+    let mut vec = Vec::new();
+    let len = V2DeflateSerializer::new().serialize(&h, &mut vec).unwrap();
+
+    // the zlib stream ends with a checksum of the uncompressed data
+    vec[len - 1] ^= 1;
+
+    // with one byte per read, the histogram is complete before the decoder gets to the checksum
+    let res: Result<Histogram<u64>, _> =
+        Deserializer::new().deserialize(&mut OneByteAtATime::new(&vec));
+    assert!(matches!(res, Err(DeserializeError::IoError(_))), "{res:?}");
 }
 
 #[test]
