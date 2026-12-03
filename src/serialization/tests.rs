@@ -1,19 +1,24 @@
-use super::deserializer::{Deserializer, varint_read, varint_read_slice, zig_zag_decode};
+use super::deserializer::{
+    DeserializeError, Deserializer, varint_read, varint_read_slice, zig_zag_decode,
+};
 use super::v2_serializer::{
     counts_array_max_encoded_size, encode_counts, varint_write, zig_zag_encode,
 };
 use super::{
-    Serializer, V2_COOKIE, V2_HEADER_SIZE, V2DeflateSerializer, V2SerializeError, V2Serializer,
+    Serializer, V2_COMPRESSED_COOKIE, V2_COOKIE, V2_HEADER_SIZE, V2DeflateSerializer,
+    V2SerializeError, V2Serializer,
 };
 use crate::tests::helpers::histo64;
 use crate::{Counter, Histogram};
-use byteorder::{BigEndian, ReadBytesExt};
+use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use num_traits::ToPrimitive;
 use rand::RngExt;
 use rand::distr::Distribution;
 use rand::distr::uniform::{SampleUniform, Uniform};
 use std::fmt::{Debug, Display};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::iter::once;
 
 use self::rand_varint::*;
@@ -176,6 +181,96 @@ fn serialize_roundtrip_random_v2_deflate_u16() {
 #[test]
 fn serialize_roundtrip_random_v2_deflate_u8() {
     do_serialize_roundtrip_random(V2DeflateSerializer::new(), u8::MAX);
+}
+
+#[test]
+fn serialize_roundtrip_max_encoded_size() {
+    let mut h = histo64(1, u64::MAX, 3);
+    let counts_len = h.counts.len();
+
+    // a count this large takes all 9 bytes of a varint
+    for index in 0..counts_len {
+        h.record_n(h.value_for(index), 1 << 56).unwrap();
+    }
+
+    let mut s = V2Serializer::new();
+    let mut vec = Vec::new();
+
+    let bytes_written = s.serialize(&h, &mut vec).unwrap();
+    assert_eq!(
+        V2_HEADER_SIZE + counts_array_max_encoded_size(counts_len).unwrap(),
+        bytes_written
+    );
+
+    let mut d = Deserializer::new();
+
+    let mut cursor = Cursor::new(vec);
+    let h2: Histogram<u64> = d.deserialize(&mut cursor).unwrap();
+
+    assert_deserialized_histogram_matches_orig(h, h2);
+}
+
+#[test]
+fn deserialize_payload_len_beyond_max_encoded_size() {
+    let max_len = counts_array_max_encoded_size(histo64(1, 2047, 3).counts.len()).unwrap();
+
+    // no payload at all, so the header alone has to be enough to reject these
+    for payload_len in [max_len as u32 + 1, u32::MAX] {
+        let v2 = v2_bytes(payload_len, 1, 2047, 3, &[]);
+
+        for vec in [v2_deflate_bytes(&v2), v2] {
+            let res: Result<Histogram<u64>, _> =
+                Deserializer::new().deserialize(&mut vec.as_slice());
+            assert_eq!(
+                DeserializeError::EncodedArrayTooLong.to_string(),
+                res.unwrap_err().to_string()
+            );
+        }
+    }
+}
+
+#[test]
+fn deserialize_counts_up_to_end_of_counts_array() {
+    // 2048 counts
+    for (case, counts_or_zeros, total_count) in [
+        ("a count, then zeros", vec![1, -2047], 1),
+        ("zeros, then a count", vec![-2047, 1], 1),
+        ("one run of zeros", vec![-2048], 0),
+        ("two runs of zeros", vec![-2047, -1], 0),
+        ("single zeros", vec![0; 2048], 0),
+    ] {
+        let payload = v2_payload(&counts_or_zeros);
+        let vec = v2_bytes(payload.len() as u32, 1, 2047, 3, &payload);
+
+        let h: Histogram<u64> = Deserializer::new()
+            .deserialize(&mut vec.as_slice())
+            .unwrap();
+        assert_eq!(total_count, h.len(), "{case}");
+    }
+}
+
+#[test]
+fn deserialize_counts_past_end_of_counts_array() {
+    // 2048 counts
+    for (case, counts_or_zeros) in [
+        ("a count past the end", vec![-2048, 1]),
+        ("a zero past the end", vec![-2048, 0]),
+        ("one zero too many", vec![0; 2049]),
+        ("a run that ends past the end", vec![-2049]),
+        ("a run past the end", vec![-2048, -1]),
+        ("a run after the last count", vec![-2047, 1, -1]),
+        ("a run of i64::MIN zeros", vec![i64::MIN]),
+    ] {
+        let payload = v2_payload(&counts_or_zeros);
+        let vec = v2_bytes(payload.len() as u32, 1, 2047, 3, &payload);
+
+        let res: Result<Histogram<u64>, _> = Deserializer::new().deserialize(&mut vec.as_slice());
+        assert_eq!(
+            DeserializeError::EncodedArrayTooLong.to_string(),
+            res.unwrap_err().to_string(),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -529,6 +624,60 @@ fn do_varint_write_read_slice_roundtrip_rand(byte_length: usize) {
         // make sure the other bytes are all still 0
         assert_eq!(vec![0; 9 - bytes_written], &buf[bytes_written..]);
     }
+}
+
+/// A V2 header for the given bounds that announces `payload_len` bytes of payload, followed by
+/// `payload`.
+fn v2_bytes(payload_len: u32, low: u64, high: u64, digits: u32, payload: &[u8]) -> Vec<u8> {
+    let mut vec = Vec::new();
+
+    vec.write_u32::<BigEndian>(V2_COOKIE).unwrap();
+    vec.write_u32::<BigEndian>(payload_len).unwrap();
+    // normalizing offset
+    vec.write_u32::<BigEndian>(0).unwrap();
+    vec.write_u32::<BigEndian>(digits).unwrap();
+    vec.write_u64::<BigEndian>(low).unwrap();
+    vec.write_u64::<BigEndian>(high).unwrap();
+    // conversion ratio
+    vec.write_f64::<BigEndian>(1.0).unwrap();
+    assert_eq!(V2_HEADER_SIZE, vec.len());
+
+    vec.extend_from_slice(payload);
+    vec
+}
+
+/// The payload that `encode_counts` would write for these numbers: a count as it is, and a run of
+/// zeros as the negative of its length.
+fn v2_payload(counts_or_zeros: &[i64]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let mut buf = [0; 9];
+
+    for &count_or_zeros in counts_or_zeros {
+        let bytes_written = varint_write(zig_zag_encode(count_or_zeros), &mut buf);
+        payload.extend_from_slice(&buf[..bytes_written]);
+    }
+
+    payload
+}
+
+/// `v2`, compressed and framed the way `V2DeflateSerializer` does it.
+fn v2_deflate_bytes(v2: &[u8]) -> Vec<u8> {
+    let mut vec = Vec::new();
+
+    vec.write_u32::<BigEndian>(V2_COMPRESSED_COOKIE).unwrap();
+    // placeholder for length
+    vec.write_u32::<BigEndian>(0).unwrap();
+
+    let mut compressor = ZlibEncoder::new(&mut vec, Compression::default());
+    compressor.write_all(v2).unwrap();
+    let _ = compressor.finish().unwrap();
+
+    let compressed_len = vec.len() - 8;
+    (&mut vec[4..8])
+        .write_u32::<BigEndian>(compressed_len as u32)
+        .unwrap();
+
+    vec
 }
 
 fn do_serialize_roundtrip_random<S, T>(mut serializer: S, max_count: T)

@@ -1,3 +1,4 @@
+use super::v2_serializer::counts_array_max_encoded_size;
 use super::{V2_COMPRESSED_COOKIE, V2_COOKIE};
 use crate::{Counter, Histogram, RestatState};
 use byteorder::{BigEndian, ReadBytesExt};
@@ -159,6 +160,13 @@ impl Deserializer {
 
         let mut h = Histogram::new_with_bounds(low, high, num_digits)
             .map_err(|_| DeserializeError::InvalidParameters)?;
+
+        // payload_len comes straight from the input, and payload_buf gets resized to it below.
+        if counts_array_max_encoded_size(h.distinct_values())
+            .is_some_and(|max_len| payload_len > max_len)
+        {
+            return Err(DeserializeError::EncodedArrayTooLong);
+        }
 
         if payload_len > self.payload_buf.len() {
             self.payload_buf.resize(payload_len, 0);
@@ -342,16 +350,14 @@ impl<T: Counter> DecodeLoopState<T> {
         h: &mut Histogram<T>,
     ) -> Result<(), DeserializeError> {
         if count_or_zeros < 0 {
-            // For a valid histogram, negation won't overflow because you can't have anywhere close
-            // to even 2^32 array length
-            let zero_count = (-count_or_zeros)
+            let zero_count = count_or_zeros
+                .unsigned_abs()
                 .to_usize()
-                .ok_or(DeserializeError::UsizeTypeTooSmall)?;
+                // dest_index never moves past the end of the counts, so this can't underflow
+                .filter(|&zero_count| zero_count <= h.distinct_values() - self.dest_index)
+                .ok_or(DeserializeError::EncodedArrayTooLong)?;
             // skip the zeros
-            self.dest_index = self
-                .dest_index
-                .checked_add(zero_count)
-                .ok_or(DeserializeError::UsizeTypeTooSmall)?;
+            self.dest_index += zero_count;
         } else {
             let count: T =
                 T::from_i64(count_or_zeros).ok_or(DeserializeError::UnsuitableCounterType)?;
@@ -361,12 +367,12 @@ impl<T: Counter> DecodeLoopState<T> {
                     .map_err(|_| DeserializeError::EncodedArrayTooLong)?;
 
                 restat_state.on_nonzero_count(self.dest_index, count);
+            } else if self.dest_index >= h.distinct_values() {
+                // set_count_at_index above only checks the non-zero counts
+                return Err(DeserializeError::EncodedArrayTooLong);
             }
 
-            self.dest_index = self
-                .dest_index
-                .checked_add(1)
-                .ok_or(DeserializeError::UsizeTypeTooSmall)?;
+            self.dest_index += 1;
         }
 
         Ok(())

@@ -116,7 +116,7 @@ fn max_encoded_size<T: Counter>(h: &Histogram<T>) -> Option<usize> {
         .and_then(|x| x.checked_add(V2_HEADER_SIZE))
 }
 
-// Only public for testing.
+// Only public for the deserializer and for testing.
 pub fn counts_array_max_encoded_size(length: usize) -> Option<usize> {
     // LEB128-64b9B uses at most 9 bytes
     // Won't overflow (except sometimes on 16 bit systems) because largest possible counts
