@@ -1,19 +1,24 @@
-use super::deserializer::{Deserializer, varint_read, varint_read_slice, zig_zag_decode};
+use super::deserializer::{
+    DeserializeError, Deserializer, varint_read, varint_read_slice, zig_zag_decode,
+};
 use super::v2_serializer::{
     counts_array_max_encoded_size, encode_counts, varint_write, zig_zag_encode,
 };
 use super::{
-    Serializer, V2_COOKIE, V2_HEADER_SIZE, V2DeflateSerializer, V2SerializeError, V2Serializer,
+    Serializer, V2_COMPRESSED_COOKIE, V2_COOKIE, V2_HEADER_SIZE, V2DeflateSerializer,
+    V2SerializeError, V2Serializer,
 };
 use crate::tests::helpers::histo64;
 use crate::{Counter, Histogram};
-use byteorder::{BigEndian, ReadBytesExt};
+use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use num_traits::ToPrimitive;
 use rand::RngExt;
 use rand::distr::Distribution;
 use rand::distr::uniform::{SampleUniform, Uniform};
 use std::fmt::{Debug, Display};
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Write};
 use std::iter::once;
 
 use self::rand_varint::*;
@@ -176,6 +181,97 @@ fn serialize_roundtrip_random_v2_deflate_u16() {
 #[test]
 fn serialize_roundtrip_random_v2_deflate_u8() {
     do_serialize_roundtrip_random(V2DeflateSerializer::new(), u8::MAX);
+}
+
+#[test]
+fn deserialize_deflate_leaves_reader_at_end_of_histogram() {
+    let mut h = histo64(1, 2047, 3);
+    h.record(42).unwrap();
+
+    let mut s = V2DeflateSerializer::new();
+    let mut vec = Vec::new();
+
+    for _ in 0..2 {
+        let _ = s.serialize(&h, &mut vec).unwrap();
+    }
+
+    // with one byte per read, the first histogram is complete before its zlib stream has been
+    // read to the end
+    let mut reader = OneByteAtATime::new(&vec);
+    let mut d = Deserializer::new();
+
+    for _ in 0..2 {
+        let h2: Histogram<u64> = d.deserialize(&mut reader).unwrap();
+        assert_eq!(h, h2);
+    }
+
+    assert!(reader.input.is_empty());
+}
+
+#[test]
+fn deserialize_deflate_skips_to_end_of_compressed_length() {
+    let mut h = histo64(1, 2047, 3);
+    h.record(42).unwrap();
+
+    let mut v2 = Vec::new();
+    let _ = V2Serializer::new().serialize(&h, &mut v2).unwrap();
+
+    // the compressed length covers a few bytes more than the zlib stream takes up
+    let padding = [0xFF; 3];
+    let mut vec = v2_deflate_bytes(&v2);
+    let compressed_len = vec.len() - 8 + padding.len();
+    (&mut vec[4..8])
+        .write_u32::<BigEndian>(compressed_len as u32)
+        .unwrap();
+    vec.extend_from_slice(&padding);
+    // and is followed by another histogram
+    vec.extend_from_slice(&v2_deflate_bytes(&v2));
+
+    let mut reader = OneByteAtATime::new(&vec);
+    let mut d = Deserializer::new();
+
+    for _ in 0..2 {
+        let h2: Histogram<u64> = d.deserialize(&mut reader).unwrap();
+        assert_eq!(h, h2);
+    }
+
+    assert!(reader.input.is_empty());
+}
+
+#[test]
+fn deserialize_deflate_data_after_histogram() {
+    let mut h = histo64(1, 2047, 3);
+    h.record(42).unwrap();
+
+    let mut v2 = Vec::new();
+    let _ = V2Serializer::new().serialize(&h, &mut v2).unwrap();
+
+    // a byte in the zlib stream that isn't part of the histogram
+    v2.push(0);
+
+    let res: Result<Histogram<u64>, _> =
+        Deserializer::new().deserialize(&mut v2_deflate_bytes(&v2).as_slice());
+    assert_eq!(
+        DeserializeError::EncodedArrayTooLong.to_string(),
+        res.unwrap_err().to_string()
+    );
+}
+
+#[test]
+fn deserialize_deflate_corrupt_checksum() {
+    let mut h = histo64(1, 2047, 3);
+    h.record(42).unwrap();
+
+    let mut vec = Vec::new();
+    let len = V2DeflateSerializer::new().serialize(&h, &mut vec).unwrap();
+
+    // the zlib stream ends with a checksum of the uncompressed data
+    vec[len - 1] ^= 1;
+
+    // with one byte per read, the histogram is complete before the decoder gets to the checksum
+    let res: Result<Histogram<u64>, _> =
+        Deserializer::new().deserialize(&mut OneByteAtATime::new(&vec));
+    assert!(matches!(res, Err(DeserializeError::IoError(_))), "{res:?}");
 }
 
 #[test]
@@ -528,6 +624,53 @@ fn do_varint_write_read_slice_roundtrip_rand(byte_length: usize) {
 
         // make sure the other bytes are all still 0
         assert_eq!(vec![0; 9 - bytes_written], &buf[bytes_written..]);
+    }
+}
+
+/// `v2`, compressed and framed the way `V2DeflateSerializer` does it.
+fn v2_deflate_bytes(v2: &[u8]) -> Vec<u8> {
+    let mut vec = Vec::new();
+
+    vec.write_u32::<BigEndian>(V2_COMPRESSED_COOKIE).unwrap();
+    // placeholder for length
+    vec.write_u32::<BigEndian>(0).unwrap();
+
+    let mut compressor = ZlibEncoder::new(&mut vec, Compression::default());
+    compressor.write_all(v2).unwrap();
+    let _ = compressor.finish().unwrap();
+
+    let compressed_len = vec.len() - 8;
+    (&mut vec[4..8])
+        .write_u32::<BigEndian>(compressed_len as u32)
+        .unwrap();
+
+    vec
+}
+
+/// Hands out `input` one byte per read, with an `Interrupted` error before each byte.
+struct OneByteAtATime<'a> {
+    input: &'a [u8],
+    interrupted: bool,
+}
+
+impl<'a> OneByteAtATime<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        OneByteAtATime {
+            input,
+            interrupted: false,
+        }
+    }
+}
+
+impl Read for OneByteAtATime<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+
+        let len = buf.len().min(1);
+        self.input.read(&mut buf[..len])
     }
 }
 
