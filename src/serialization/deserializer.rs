@@ -101,6 +101,9 @@ impl Deserializer {
     ///
     /// Note that `&[u8]` and `Cursor` are convenient implementations of `Read` if you have some
     /// bytes already in slice or `Vec` form.
+    ///
+    /// On success, the reader is left right after the histogram, so that another one can be read
+    /// from it. After an error, it is unspecified how much of the reader has been consumed.
     pub fn deserialize<T: Counter, R: Read>(
         &mut self,
         reader: &mut R,
@@ -130,7 +133,13 @@ impl Deserializer {
             return Err(DeserializeError::InvalidCookie);
         }
 
-        self.deser_v2(&mut deflate_reader)
+        let h = self.deser_v2(&mut deflate_reader)?;
+
+        // The decoder doesn't necessarily read all of the bytes this histogram takes up in the
+        // reader. Skip the rest, so that the next histogram can be read from the same reader.
+        let _ = io::copy(&mut deflate_reader.into_inner(), &mut io::sink())?;
+
+        Ok(h)
     }
 
     #[allow(clippy::float_cmp)]

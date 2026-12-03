@@ -13,6 +13,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   taking a value, so `-c` on its own was rejected, `-c false` enabled
   compression, and `-cr` was read as `--compression=r` with resize
   silently disabled.
+- `Deserializer` now always leaves the reader right after a V2 + DEFLATE
+  histogram. It used to stop as soon as the histogram was complete,
+  which could be a few bytes short of the end of its zlib stream, and
+  the next histogram read from the same reader then failed with
+  `InvalidCookie`. This happened when those last bytes came in a
+  separate read, as they can from a socket, and with any reader when the
+  compressed length was a few bytes over a multiple of 32 KiB.
 
 ### Removed
 
