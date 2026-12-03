@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   taking a value, so `-c` on its own was rejected, `-c false` enabled
   compression, and `-cr` was read as `--compression=r` with resize
   silently disabled.
+- `Deserializer` now rejects a payload length that is longer than the
+  histogram's counts can take up (9 bytes per count) with
+  `EncodedArrayTooLong`, before it allocates anything for the payload.
+  It used to size its buffer by whatever length the header gave, so 40
+  bytes of input could make it allocate and zero 4 GiB before failing.
 
 ### Removed
 

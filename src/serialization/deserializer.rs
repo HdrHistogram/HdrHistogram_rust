@@ -1,3 +1,4 @@
+use super::v2_serializer::counts_array_max_encoded_size;
 use super::{V2_COMPRESSED_COOKIE, V2_COOKIE};
 use crate::{Counter, Histogram, RestatState};
 use byteorder::{BigEndian, ReadBytesExt};
@@ -159,6 +160,13 @@ impl Deserializer {
 
         let mut h = Histogram::new_with_bounds(low, high, num_digits)
             .map_err(|_| DeserializeError::InvalidParameters)?;
+
+        // payload_len comes straight from the input, and payload_buf gets resized to it below.
+        if counts_array_max_encoded_size(h.distinct_values())
+            .is_some_and(|max_len| payload_len > max_len)
+        {
+            return Err(DeserializeError::EncodedArrayTooLong);
+        }
 
         if payload_len > self.payload_buf.len() {
             self.payload_buf.resize(payload_len, 0);
